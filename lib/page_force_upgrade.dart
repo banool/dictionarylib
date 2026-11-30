@@ -1,3 +1,4 @@
+import 'dart:async' show unawaited;
 import 'dart:io';
 
 import 'package:store_redirect/store_redirect.dart';
@@ -12,13 +13,44 @@ import 'package:http/http.dart' as http;
 import 'common.dart';
 import 'globals.dart';
 
+/// Decides whether this build has been yanked and must be replaced.
+///
+/// A launch doesn't wait on the network for this. The list of yanked versions
+/// is stored every time it is fetched, and a launch decides from the stored
+/// copy:
+///
+/// - The stored copy doesn't list this version (or there is none yet): the
+///   app starts at once, and the list is fetched behind the first screen. If
+///   that fetch says this version is yanked, [onYankedLater] is told, so the
+///   person is turned away within moments rather than at the next launch.
+/// - The stored copy lists this version: ask again, waiting up to
+///   [kMetadataFetchTimeout], because the version may have been taken off the
+///   list since. A fresh answer wins either way; with no answer the stored one
+///   stands and the person is turned away.
 abstract class YankedVersionChecker {
-  /// Private. Just can't mark it as such bc unimplemented private superclass
-  /// methods don't play nice.
-  Future<List<String>> getYankedVersions();
+  /// Fetch the yanked versions, or null if they couldn't be fetched. Private
+  /// in spirit; it's public only so a subclass can supply it.
+  Future<List<String>?> fetchYankedVersions({required Duration timeout});
 
-  // Call this after loadPackageInfo, since that's where we set up the package info.
-  Future<void> throwIfShouldUpgrade() async {
+  /// The yanked versions as last fetched, or null if none are stored.
+  List<String>? cachedYankedVersions() =>
+      sharedPreferences.getStringList(KEY_YANKED_VERSIONS_CACHE);
+
+  Future<List<String>?> _fetchAndStore({required Duration timeout}) async {
+    final fresh = await fetchYankedVersions(timeout: timeout);
+    if (fresh != null) {
+      await sharedPreferences.setStringList(KEY_YANKED_VERSIONS_CACHE, fresh);
+    }
+    return fresh;
+  }
+
+  /// Throws [YankedVersionError] if this version is known to be yanked. See
+  /// the class comment for what it waits for (almost never anything).
+  ///
+  /// Call this after loadPackageInfo and once [sharedPreferences] is set.
+  Future<void> throwIfShouldUpgrade({
+    void Function(YankedVersionError error)? onYankedLater,
+  }) async {
     if (packageInfo == null) {
       printAndLog(
         "packageInfo is null, can't decide whether app is a yanked version. Not forcing upgrade.",
@@ -26,15 +58,31 @@ abstract class YankedVersionChecker {
       return;
     }
     var version = packageInfo!.version;
-    var yankedVersions = await getYankedVersions();
-    printAndLog("App version: $version // Yanked versions: $yankedVersions");
+    final cached = cachedYankedVersions();
+    printAndLog("App version: $version // Stored yanked versions: $cached");
 
-    if (yankedVersions.contains(version)) {
+    if (cached != null && cached.contains(version)) {
+      final fresh = await _fetchAndStore(timeout: kMetadataFetchTimeout);
+      if (fresh != null && !fresh.contains(version)) {
+        printAndLog("This version is no longer yanked, carrying on");
+        return;
+      }
       printAndLog(
         "User is running yanked version, throwing exception to force upgrade",
       );
-      throw YankedVersionError(version, yankedVersions);
+      throw YankedVersionError(version, fresh ?? cached);
     }
+
+    unawaited(() async {
+      final fresh = await _fetchAndStore(
+        timeout: kBackgroundMetadataFetchTimeout,
+      );
+      printAndLog("App version: $version // Yanked versions: $fresh");
+      if (fresh != null && fresh.contains(version)) {
+        printAndLog("User is running a version yanked since the last launch");
+        onYankedLater?.call(YankedVersionError(version, fresh));
+      }
+    }());
   }
 }
 
@@ -45,33 +93,50 @@ class YankedVersionError extends Error {
   YankedVersionError(this.version, this.yankedVersions);
 }
 
-// We set a short timeout because if we fail to get the yanked versions and it
-// turns out they're running a yanked version, the worst case is just that
-// they'll go to the error fallback page instead, which is just more confusing.
-// Given most people will not be on yanked versions we don't want to make this
-// add too much startup latency.
+/// Reads the yanked versions from a file on GitHub: one version per line.
 class GitHubYankedVersionChecker extends YankedVersionChecker {
   final String uri;
 
   GitHubYankedVersionChecker(this.uri);
 
+  /// A version as it appears in pubspec's `version:` before the `+`.
+  static final RegExp _versionLine = RegExp(r'^\d+(\.\d+)*$');
+
+  /// The versions in a yanked_versions file, or null if [body] isn't one:
+  /// every line that isn't blank has to be a version. A captive portal's page
+  /// answering with a 200 fails that, which matters now that the answer is
+  /// stored: it must not wipe out a list that says this build is yanked.
+  static List<String>? parseYankedVersions(String body) {
+    final lines = body
+        .split("\n")
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty)
+        .toList();
+    if (lines.any((line) => !_versionLine.hasMatch(line))) return null;
+    return lines;
+  }
+
   @override
-  Future<List<String>> getYankedVersions() async {
+  Future<List<String>?> fetchYankedVersions({required Duration timeout}) async {
     try {
-      var response = await http
-          .get(Uri.parse(uri))
-          .timeout(kMetadataFetchTimeout);
+      var response = await http.get(Uri.parse(uri)).timeout(timeout);
       if (response.statusCode != 200) {
         throw Exception(
           "HTTP response for getting yanked versions was non 200: ${response.statusCode}",
         );
       }
-      return response.body.split("\n");
+      final versions = parseYankedVersions(response.body);
+      if (versions == null) {
+        throw const FormatException(
+          "The response isn't a yanked versions file",
+        );
+      }
+      return versions;
     } catch (e) {
       printAndLog(
         "Failed to get yanked versions, continuing without raising an error: $e",
       );
-      return [];
+      return null;
     }
   }
 }

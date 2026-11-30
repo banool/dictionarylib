@@ -75,6 +75,14 @@ class Analytics {
   /// the session id rotates.
   static final Set<String> _screensThisSession = {};
 
+  /// How many `video_first_frame` events this session has sent (see
+  /// [trackVideoFirstFrame]). Reset whenever the session id rotates.
+  static int _videoTimingsThisSession = 0;
+
+  /// The most `video_first_frame` events one session sends. A session can open
+  /// hundreds of videos; the first few are enough to say how long people wait.
+  static const int maxVideoTimingsPerSession = 10;
+
   static bool _enabled = false;
   static String _appKey = '';
   static Uri? _ingestUrl;
@@ -192,6 +200,56 @@ class Analytics {
     return '100+';
   }
 
+  /// Coarse bucket label, in milliseconds, for how long something took. Use it
+  /// for every duration, for the same reason as [bucket]: only the band leaves
+  /// the device. The bands are narrow where a wait starts to be felt and wide
+  /// past the point where it is simply "too long".
+  static String durationBucket(int ms) {
+    if (ms < 100) return '0-100';
+    if (ms < 250) return '100-250';
+    if (ms < 500) return '250-500';
+    if (ms < 750) return '500-750';
+    if (ms < 1000) return '750-1000';
+    if (ms < 1500) return '1000-1500';
+    if (ms < 2000) return '1500-2000';
+    if (ms < 3000) return '2000-3000';
+    if (ms < 5000) return '3000-5000';
+    if (ms < 10000) return '5000-10000';
+    return '10000+';
+  }
+
+  /// Record how long a video the person was waiting for took to show its first
+  /// frame: [totalMs] from the moment the player asked for it, of which
+  /// [fetchMs] went on getting the file (a cache lookup, or the download).
+  /// [cached] says whether the file was already on the device, null when that
+  /// isn't known (caching switched off). [sourceKind] is what the player was
+  /// handed, `file` or `url`, as in the failure events.
+  ///
+  /// Sent for the first [maxVideoTimingsPerSession] videos of a session only;
+  /// `nth` buckets which of those it was, because the first video of a session
+  /// also pays for the connection to the media host.
+  static void trackVideoFirstFrame({
+    required int totalMs,
+    required int fetchMs,
+    required bool? cached,
+    required String sourceKind,
+  }) {
+    if (!_enabled) return;
+    _evalSessionId(); // resets the count if the session aged out
+    if (_videoTimingsThisSession >= maxVideoTimingsPerSession) return;
+    _videoTimingsThisSession += 1;
+    track(
+      'video_first_frame',
+      props: {
+        'total': durationBucket(totalMs),
+        'fetch': durationBucket(fetchMs),
+        'cached': cached,
+        'source_kind': sourceKind,
+        'nth': bucket(_videoTimingsThisSession),
+      },
+    );
+  }
+
   /// Record a screen view, **deduplicated per session**: each base route emits
   /// at most once per session. Screen views on every navigation would dominate
   /// event volume (and Aptabase's free tier is small), whereas once-per-session
@@ -299,6 +357,7 @@ class Analytics {
     _lifecycle = null;
     _buffer.clear();
     _screensThisSession.clear();
+    _videoTimingsThisSession = 0;
     _enabled = false;
     _appKey = '';
     _ingestUrl = null;
@@ -419,6 +478,7 @@ class Analytics {
     if (now.difference(_lastTouch) > _sessionTimeout) {
       _sessionId = _newSessionId();
       _screensThisSession.clear();
+      _videoTimingsThisSession = 0;
     }
     _lastTouch = now;
     return _sessionId;

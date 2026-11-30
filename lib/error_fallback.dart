@@ -241,16 +241,28 @@ class _ErrorFallbackState extends State<ErrorFallback> {
         ),
       ),
       const SizedBox(height: 24),
-      if (advisoriesResponse != null &&
-          advisoriesResponse!.advisories.isNotEmpty) ...[
-        Text(
-          l.errorFallbackAdvisoriesTitle,
-          style: theme.textTheme.titleMedium,
-        ),
-        const SizedBox(height: 8),
-        getAdvisoriesInner(),
-        const SizedBox(height: 16),
-      ],
+      // The advisories are fetched behind startup, so they can turn up after
+      // this screen has: listen rather than read them once.
+      ValueListenableBuilder<AdvisoriesResponse?>(
+        valueListenable: advisoriesNotifier,
+        builder: (context, response, _) {
+          if (response == null || response.advisories.isEmpty) {
+            return const SizedBox.shrink();
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                l.errorFallbackAdvisoriesTitle,
+                style: theme.textTheme.titleMedium,
+              ),
+              const SizedBox(height: 8),
+              getAdvisoriesInner(),
+              const SizedBox(height: 16),
+            ],
+          );
+        },
+      ),
       Semantics(
         identifier: 'error-fallback-details',
         child: ExpansionTile(

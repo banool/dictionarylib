@@ -86,27 +86,9 @@ class AdvisoriesResponse {
   AdvisoriesResponse({required this.advisories, required this.newAdvisories});
 }
 
-// Returns the advisories and whether there is a new advisory. It returns them
-// in order from old to new. If we failed to lookup the advisories we return
-// null.
-Future<AdvisoriesResponse?> getAdvisories(Uri advisoriesFileUri) async {
-  printAndLog("Fetching advisories");
-
-  // Pull the number of advisories we've seen in the past from storage.
-  int numKnownAdvisories = sharedPreferences.getInt(KEY_ADVISORY_VERSION) ?? 0;
-
-  // Get the advisories file.
-  String? rawData;
-  try {
-    var result = await http
-        .get(advisoriesFileUri)
-        .timeout(kMetadataFetchTimeout);
-    rawData = result.body;
-  } catch (e) {
-    printAndLog("Failed to get advisory: $e");
-    return null;
-  }
-
+/// Parses an advisories file into the advisories that apply to this build,
+/// oldest first. Pure apart from the version filter, which reads [packageInfo].
+List<Advisory> parseAdvisories(String rawData) {
   // Each advisory is a list of strings, the lines from within the section.
   List<Advisory> advisories = [];
   var inSection = false;
@@ -174,19 +156,110 @@ Future<AdvisoriesResponse?> getAdvisories(Uri advisoriesFileUri) async {
       currentLines.add(line);
     }
   }
+  return advisories;
+}
 
-  bool newAdvisories = numKnownAdvisories < advisories.length;
+/// Whether [body] is an advisories file at all, as opposed to whatever a
+/// captive portal or an error page answered with a 200. Every advisories file
+/// has a comment header or at least one section, and neither marker turns up
+/// in HTML. Keeps a bad answer from replacing the stored copy.
+bool looksLikeAdvisoriesFile(String body) => body
+    .split("\n")
+    .any((line) => line.startsWith("////") || line.startsWith("START==="));
 
-  // Write back the new latest advisories version we'v seen.
-  await sharedPreferences.setInt(KEY_ADVISORY_VERSION, advisories.length);
-
-  printAndLog(
-    "Fetched ${advisories.length} advisories. There are new advisories: $newAdvisories",
-  );
-
+/// [advisories] with the "new" flag worked out against the number the person
+/// has already been shown ([KEY_ADVISORY_VERSION], which [markAdvisoriesSeen]
+/// advances).
+AdvisoriesResponse _responseFor(List<Advisory> advisories) {
+  int numKnownAdvisories = sharedPreferences.getInt(KEY_ADVISORY_VERSION) ?? 0;
   return AdvisoriesResponse(
     advisories: advisories,
-    newAdvisories: newAdvisories,
+    newAdvisories: numKnownAdvisories < advisories.length,
+  );
+}
+
+/// The advisories as of the last successful fetch, read from storage with no
+/// network. Null when nothing has been stored yet (a fresh install, or the
+/// first launch of a build with this cache), or when the stored copy can't be
+/// read. This is what the first screen is drawn from; [refreshAdvisories]
+/// brings it up to date afterwards.
+AdvisoriesResponse? loadCachedAdvisories() {
+  try {
+    final cached = sharedPreferences.getString(KEY_ADVISORIES_CACHE);
+    if (cached == null) return null;
+    final response = _responseFor(parseAdvisories(cached));
+    printAndLog(
+      "Loaded ${response.advisories.length} advisories from storage. There are new advisories: ${response.newAdvisories}",
+    );
+    return response;
+  } catch (e) {
+    printAndLog("Failed to read stored advisories: $e");
+    return null;
+  }
+}
+
+/// Fetches the advisories file and stores it for the next launch. Returns the
+/// advisories, oldest first, and whether any are new to this person; null if
+/// the fetch failed or didn't return an advisories file, in which case
+/// whatever is stored is left as it was.
+///
+/// Nothing waits on this at startup (see setupDictionaryApp), so the timeout
+/// only bounds how long a dead connection is held open.
+Future<AdvisoriesResponse?> refreshAdvisories(
+  Uri advisoriesFileUri, {
+  Duration timeout = kBackgroundMetadataFetchTimeout,
+}) async {
+  printAndLog("Fetching advisories");
+
+  String rawData;
+  try {
+    var result = await http.get(advisoriesFileUri).timeout(timeout);
+    if (result.statusCode != 200) {
+      throw Exception("HTTP ${result.statusCode}");
+    }
+    if (!looksLikeAdvisoriesFile(result.body)) {
+      throw const FormatException("The response isn't an advisories file");
+    }
+    rawData = result.body;
+  } catch (e) {
+    printAndLog("Failed to get advisory: $e");
+    return null;
+  }
+
+  final List<Advisory> advisories;
+  try {
+    advisories = parseAdvisories(rawData);
+  } catch (e) {
+    printAndLog("Failed to parse the fetched advisories: $e");
+    return null;
+  }
+
+  await sharedPreferences.setString(KEY_ADVISORIES_CACHE, rawData);
+
+  // If advisories were taken away, bring the seen count down with them, so
+  // the next one added still counts as new.
+  int numKnownAdvisories = sharedPreferences.getInt(KEY_ADVISORY_VERSION) ?? 0;
+  if (numKnownAdvisories > advisories.length) {
+    await sharedPreferences.setInt(KEY_ADVISORY_VERSION, advisories.length);
+  }
+
+  final response = _responseFor(advisories);
+  printAndLog(
+    "Fetched ${advisories.length} advisories. There are new advisories: ${response.newAdvisories}",
+  );
+  return response;
+}
+
+/// Records that the person has been shown every advisory there is right now,
+/// so none of them counts as new at the next launch. Called when the News page
+/// opens. The session's own flag ([AdvisoriesResponse.newAdvisories]) is left
+/// for the caller, which keeps the page's "new" marker up while it is open.
+Future<void> markAdvisoriesSeen() async {
+  final response = advisoriesResponse;
+  if (response == null) return;
+  await sharedPreferences.setInt(
+    KEY_ADVISORY_VERSION,
+    response.advisories.length,
   );
 }
 

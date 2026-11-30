@@ -99,9 +99,40 @@ bool enableFlashcardsKnob = true;
 // This is whether to show the flashcard stuff as a result of the knob + switch.
 late bool showFlashcards;
 
-// Advisory if there is a new one.
-AdvisoriesResponse? advisoriesResponse;
+/// The advisories, and whether any are new to this person. Starts as whatever
+/// the last launch stored (null on a fresh install) and is replaced when the
+/// background fetch lands, which can be after the first screen is up: anything
+/// that draws from it listens here.
+final ValueNotifier<AdvisoriesResponse?> advisoriesNotifier = ValueNotifier(
+  null,
+);
+AdvisoriesResponse? get advisoriesResponse => advisoriesNotifier.value;
+set advisoriesResponse(AdvisoriesResponse? value) =>
+    advisoriesNotifier.value = value;
+
+/// Whether the News page has been opened for this session's new advisories,
+/// or shouldn't be (see [applyRefreshedAdvisories]).
 bool advisoryShownOnce = false;
+
+/// True once the app proper has drawn its first frame (set by
+/// runDictionaryApp). Before that, a late answer from the network can still
+/// shape what the person first sees; after it, it must not take over the
+/// screen they are already using.
+bool appFirstFrameShown = false;
+
+/// Take in advisories that the background fetch brought back.
+///
+/// If they land before the app's first frame, this is the same as having had
+/// them at startup: the News page opens by itself when there is something new.
+/// If the person is already using the app, new advisories only put the badge
+/// on the News button for this session, and the page opens by itself at the
+/// next launch unless they have looked by then.
+void applyRefreshedAdvisories(AdvisoriesResponse fresh) {
+  if (appFirstFrameShown && fresh.newAdvisories) {
+    advisoryShownOnce = true;
+  }
+  advisoriesResponse = fresh;
+}
 
 /// The language the app starts in: what the app's
 /// [DictAppBootstrapConfig.resolveStartingLocale] came back with, or English

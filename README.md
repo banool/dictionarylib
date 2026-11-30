@@ -49,6 +49,7 @@ The suites are the apps' end-to-end tests: each starts the real app on a simulat
 | `default_list_migration` | The first launch on an install from before Favourites became an ordinary list: plain, with favourites shared, and (SLSL) in Sinhala. One test file per kind of install, because the move happens once per launch. |
 | `save_video`, `saved_count` | Saving a single video to a list and the counts that follow from it. |
 | `review_session`, `review_early_exit` | Revision: a full session, stepping back and forward, leaving early, what is stored; sessions over new, due and forgotten cards, capped and not; random revision. |
+| `startup_metadata` | Launches against a server the test controls in place of GitHub: a launch not waiting for the advisories or the yanked-versions list, both being read from what the last launch stored, a version being yanked and un-yanked, and news published while the app is open. |
 | `theme_picker`, `toast_dismiss` | Smaller pieces of UI. |
 | `screenshot` | The store screenshots. |
 

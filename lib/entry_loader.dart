@@ -5,7 +5,7 @@ import 'package:archive/archive.dart';
 import 'package:dictionarylib/entry_list.dart';
 import 'package:dictionarylib/entry_types.dart';
 import 'package:dictionarylib/globals.dart';
-import 'package:flutter/foundation.dart' show ValueNotifier, kIsWeb;
+import 'package:flutter/foundation.dart' show ValueNotifier, compute, kIsWeb;
 import 'package:path_provider/path_provider.dart';
 
 import 'common.dart';
@@ -34,6 +34,10 @@ String _compressForWeb(String data) =>
 
 String _decompressFromWeb(String stored) =>
     utf8.decode(GZipDecoder().decodeBytes(base64Decode(stored)));
+
+/// Turns the dictionary dump (probably JSON) into entries. See
+/// [EntryLoader.backgroundEntriesParser] for what one of these may touch.
+typedef EntriesParser = Set<Entry> Function(String data);
 
 abstract class EntryLoader {
   /// Live status of an in-flight dictionary download, for the cold-start
@@ -70,6 +74,15 @@ abstract class EntryLoader {
 
   /// Try to load data from local storage. If there was an error we won't throw
   /// but instead log and return an empty set.
+  ///
+  /// This is the launch path, and it parses on the UI isolate on purpose. The
+  /// native splash is a still image and everything else in startup waits for
+  /// the dictionary, so there is nothing for a background isolate to keep
+  /// moving, and handing the work to one made a launch slower: measured on a
+  /// release build on an Android emulator (2026-11-30), the dictionary was
+  /// ready about 45 ms later (roughly 235 ms after main against 190 ms) with
+  /// the read and parse on a background isolate. [parseEntries] is for when
+  /// the screen is live.
   Future<Set<Entry>> loadEntriesFromLocalStorage() async {
     String? data;
 
@@ -109,6 +122,20 @@ abstract class EntryLoader {
       );
       return {};
     }
+  }
+
+  /// Parse a dump that has just been downloaded: on a background isolate when
+  /// the loader has a [backgroundEntriesParser], else right here. Throws
+  /// whatever the parser throws.
+  ///
+  /// A download is applied while something is on screen: the loading screen
+  /// on a first launch, or the app itself when a refresh lands behind it.
+  /// Parsing the dump on the UI isolate froze both for as long as it took.
+  Future<Set<Entry>> parseEntries(String data) async {
+    final parser = backgroundEntriesParser;
+    // Web has no isolates to give the work to.
+    if (kIsWeb || parser == null) return loadEntriesInner(data);
+    return compute(parser, data);
   }
 
   /// Set entriesGlobal and all the stuff that depends on it. Subclasses may
@@ -175,6 +202,19 @@ abstract class EntryLoader {
   /// This function should parse the data (probably JSON) and return a set of
   /// entries. It should not have any side effects.
   Set<Entry> loadEntriesInner(String data);
+
+  /// The same job as [loadEntriesInner], as a function that can run on a
+  /// background isolate. An app's loader should supply one, and implement
+  /// [loadEntriesInner] by calling it, so that a downloaded dump is parsed
+  /// without freezing whatever is on screen (see [parseEntries]). Null, the
+  /// default, parses on the UI isolate.
+  ///
+  /// It must be a top-level or static function, and it must work from its
+  /// argument alone. A background isolate has its own copies of every global,
+  /// all unset: [sharedPreferences], [mediaBaseUrls] and the rest of globals
+  /// can't be read there, and anything it writes to a global is lost. What it
+  /// returns is handed back to the UI isolate without being copied.
+  EntriesParser? get backgroundEntriesParser => null;
 
   /// Private. I just can't mark it as such because subclasses don't really
   /// work with private superclass methods.
@@ -288,14 +328,15 @@ abstract class EntryLoader {
         return null;
       }
 
-      // Deserialize the data before anything else. This parses the ~15mb dump
-      // on the UI isolate, so the loading screen's animation freezes for a few
-      // seconds here — the "applying" status below sets honest copy before
-      // that happens. Parsing in an isolate is a possible future improvement.
+      // Deserialize the data before anything else. With a
+      // backgroundEntriesParser this happens off the UI isolate, so the
+      // loading screen keeps animating on a cold start and the app stays
+      // responsive when a refresh lands mid-session; the "applying" status
+      // below says what is going on either way.
       reportDownloadStatus(
         const DictionaryDownloadStatus(stage: DictionaryDownloadStage.applying),
       );
-      Set<Entry> entries = loadEntriesInner(newData.data);
+      Set<Entry> entries = await parseEntries(newData.data);
       printAndLog(
         "Successfully deserialized new data from the internet, ${entries.length} entries",
       );

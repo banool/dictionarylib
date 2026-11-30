@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:material_ui/material_ui.dart';
 import 'package:dictionarylib/dictionarylib.dart' show DictLibLocalizations;
 
+import 'advisories.dart';
 import 'analytics.dart';
 import 'common.dart';
 import 'entry_list.dart';
@@ -108,10 +109,18 @@ class SearchPageState extends State<SearchPage> {
         if (mounted) search(widget.initialQuery!, getEntryTypes());
       });
     }
+    // The advisories can arrive (or change) after this page is up: they are
+    // fetched behind the first screen.
+    advisoriesNotifier.addListener(_onAdvisoriesChanged);
+  }
+
+  void _onAdvisoriesChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    advisoriesNotifier.removeListener(_onAdvisoriesChanged);
     _searchAnalyticsDebounce?.cancel();
     _searchFieldController.dispose();
     super.dispose();
@@ -215,11 +224,13 @@ class SearchPageState extends State<SearchPage> {
     return null;
   }
 
-  /// Open the News page — the single surface for advisories. Viewing it clears
-  /// the "new" flag for this session so the badge/pill stop drawing attention
-  /// (the persisted seen-count was already advanced when the advisories were
-  /// fetched, so subsequent launches are correct regardless).
+  /// Open the News page — the single surface for advisories. Opening it is
+  /// what counts as having seen them: the persisted seen-count is advanced
+  /// here, so later launches don't treat them as new, and the "new" flag for
+  /// this session is cleared once the page is closed so the badge/pill stop
+  /// drawing attention.
   Future<void> _openNews() async {
+    unawaited(markAdvisoriesSeen());
     await Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => const NewsPage()),

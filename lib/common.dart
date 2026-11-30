@@ -22,6 +22,12 @@ const String KEY_WEB_DICTIONARY_DATA = "web_dictionary_data";
 
 const String KEY_ADVISORY_VERSION = "advisory_version";
 
+// The advisories file as last fetched, and the yanked versions as last
+// fetched. A launch reads these and draws its first screen without waiting on
+// the network; both are refreshed in the background (see setupDictionaryApp).
+const String KEY_ADVISORIES_CACHE = "advisories_cache";
+const String KEY_YANKED_VERSIONS_CACHE = "yanked_versions_cache";
+
 const String KEY_SEARCH_FOR_WORDS = "search_for_words";
 const String KEY_SEARCH_FOR_PHRASES = "search_for_phrases";
 const String KEY_SEARCH_FOR_FINGERSPELLING = "search_for_fingerspelling";
@@ -128,11 +134,19 @@ const int NUM_DAYS_TO_CACHE = 21;
 
 const int SEARCH_FOR_NUM_ITEMS = 25;
 
-/// Timeout for the best-effort startup metadata fetches (advisories,
-/// yanked_versions, knobs). They run concurrently during startup (see the
-/// dependency graph in setupDictionaryApp) and each falls back safely on
-/// failure, so this single value bounds the worst-case splash delay they add.
+/// Timeout for a metadata fetch that startup waits for. Only one is left: the
+/// yanked_versions check on a build whose stored copy already says it is
+/// yanked (see YankedVersionChecker.throwIfShouldUpgrade), which asks again
+/// before turning the person away. It falls back to the stored answer on
+/// failure, so this bounds the splash delay it can add. Also used for a knob
+/// read.
 const Duration kMetadataFetchTimeout = Duration(seconds: 3);
+
+/// Timeout for the metadata fetches nothing waits for: the advisories and the
+/// yanked_versions refresh that run behind the first screen. Generous, because
+/// a slow answer costs nobody anything and is still worth storing for the next
+/// launch.
+const Duration kBackgroundMetadataFetchTimeout = Duration(seconds: 20);
 
 /// Timeouts for the essential dictionary-data fetches. Unlike the metadata
 /// fetches these cannot fail open — a cold start has nothing to show without

@@ -1,3 +1,4 @@
+import 'package:dictionarylib/app_bootstrap.dart' show DictAppBootstrapConfig;
 import 'package:dictionarylib/entry_loader.dart';
 import 'package:dictionarylib/common.dart' show NavigateToEntryPageFn;
 import 'package:material_ui/material_ui.dart';
@@ -13,6 +14,7 @@ class DictAppTestConfig {
     this.seedFlashcardSettings,
     this.clearFlashcardSettings,
     this.storedVideos = const [],
+    this.bootstrapConfig,
   });
 
   /// The app's `setup()` from lib/main.dart (loads the dictionary, prepares
@@ -38,6 +40,12 @@ class DictAppTestConfig {
   /// suites that put an install's storage in place before the app starts,
   /// when there is no dictionary loaded yet to pick videos from.
   final List<String> storedVideos;
+
+  /// The app's own `bootstrapConfig` from lib/main.dart, for the suites that
+  /// run the shared startup themselves with something swapped out (the
+  /// startup-metadata suite points the advisories and yanked-versions fetches
+  /// at a server it controls). Null → those suites can't run for the app.
+  final DictAppBootstrapConfig? bootstrapConfig;
 }
 
 /// App-specific knobs for the screenshot suite.

@@ -19,6 +19,7 @@ import 'revision_history.dart';
 import 'page_force_upgrade.dart';
 import 'sharing/sharing_config.dart';
 import 'startup_loading.dart';
+import 'startup_timing.dart';
 
 /// Everything app-specific about app startup. The orchestration itself —
 /// binding/splash, MediaKit, the startup dependency graph, the review-history
@@ -39,12 +40,14 @@ class DictAppBootstrapConfig {
     this.resolveStartingLocale,
   });
 
-  /// The app's advisories file (GitHub raw). Fetched best-effort at startup.
+  /// The app's advisories file (GitHub raw). A launch shows the copy stored by
+  /// the last one and fetches this behind the first screen.
   final Uri advisoriesUrl;
 
   /// The app's yanked_versions file (GitHub raw). A listed version makes
   /// startup throw YankedVersionError, which runDictionaryApp turns into the
-  /// ForceUpgradePage.
+  /// ForceUpgradePage. Decided from the copy stored by the last launch and
+  /// fetched behind the first screen (see YankedVersionChecker).
   final String yankedVersionsUrl;
 
   /// The app's knob base URL (where per-key knob files live on GitHub raw).
@@ -92,6 +95,25 @@ class DictAppBootstrapConfig {
   /// language the first time it's created. The result lands in
   /// [startingLocale].
   final Future<Locale> Function()? resolveStartingLocale;
+
+  /// This config with the advisories and yanked-versions files read from
+  /// somewhere else. For tests that stand a server of their own in for
+  /// GitHub; everything else about the app's startup stays as it ships.
+  DictAppBootstrapConfig withMetadataUrls({
+    required Uri advisoriesUrl,
+    required String yankedVersionsUrl,
+  }) => DictAppBootstrapConfig(
+    advisoriesUrl: advisoriesUrl,
+    yankedVersionsUrl: yankedVersionsUrl,
+    knobUrlBase: knobUrlBase,
+    extraStartupTasks: extraStartupTasks,
+    setupMediaAndEntryLoader: setupMediaAndEntryLoader,
+    sharingConfig: sharingConfig,
+    aptabaseAppKey: aptabaseAppKey,
+    faqUrl: faqUrl,
+    buildStartupLogo: buildStartupLogo,
+    resolveStartingLocale: resolveStartingLocale,
+  );
 }
 
 /// The shared body of the apps' `setup()`.
@@ -104,15 +126,22 @@ class DictAppBootstrapConfig {
 /// first frame. To add startup work, wire a new future to the futures it truly
 /// depends on; don't reach for a new "phase".
 ///
-/// Timing: the best-effort metadata fetches (advisories, the yanked check, any
-/// app extraStartupTasks) all run concurrently once the local HTTP
-/// prerequisites are ready, so a slow/offline network delays startup by at most
-/// one [kMetadataFetchTimeout], not the sum. The essential entry load runs
-/// concurrently with them, gated only on the extra startup tasks it needs.
+/// Timing: a launch with the dictionary on disk waits on no network at all.
+/// The advisories and the yanked-versions list are read from what the last
+/// launch stored, and both are fetched behind the first screen; what those
+/// fetches bring back is applied when it lands (see [applyRefreshedAdvisories]
+/// and [onYankedVersionDiscovered]). The one exception is a build whose stored
+/// list says it is yanked, which asks again for up to [kMetadataFetchTimeout]
+/// before turning the person away. Any app extraStartupTasks still run
+/// concurrently with the entry load, which is gated on them.
 ///
 /// [checkYankedVersion] and [handleNativeSplash] default to true for real app
 /// launches; the integration harness passes false (a forced upgrade must not
 /// veto an e2e run, and the tests own the splash).
+///
+/// [onYankedVersionDiscovered] is told when the background fetch finds that
+/// this version has been yanked since the last launch. That can be at any
+/// point after this function has started, including after it has returned.
 ///
 /// [onBlockingDownloadStarted] fires when a cold start is about to do the
 /// blocking dictionary download (see loadEntriesIntoGlobal) — runDictionaryApp
@@ -124,8 +153,10 @@ Future<void> setupDictionaryApp(
   bool checkYankedVersion = true,
   bool handleNativeSplash = true,
   void Function(EntryLoader loader)? onBlockingDownloadStarted,
+  void Function(YankedVersionError error)? onYankedVersionDiscovered,
   Duration dataRequestTimeout = kDataFetchTimeout,
 }) async {
+  StartupTiming.start();
   final widgetsBinding = WidgetsFlutterBinding.ensureInitialized();
 
   // Initialize media_kit for video playback (native only; web plays via the
@@ -148,17 +179,29 @@ Future<void> setupDictionaryApp(
 
   // sharedPreferences + proxy + cache manager. Every network fetch waits on
   // this so it honours the user's proxy setting and has prefs for caching.
-  final httpReady = setupHttpPrerequisites();
+  final httpReady = setupHttpPrerequisites().then(
+    (_) => StartupTiming.mark('prefs'),
+  );
 
-  // Best-effort metadata. Each awaits only what it needs; none blocks another,
-  // and none throws (advisories → null on failure). Knobs are no longer fetched
-  // here — enableFlashcardsKnob and the apps' former knobs are hardcoded to
-  // their long-standing values (see globals); the readKnob mechanism and the
-  // extraStartupTasks hook below remain for reintroducing a live knob.
+  // Advisories: what the last launch stored, with no network. The fetch that
+  // brings them up to date runs behind the first screen and is never waited
+  // for; it can't throw (a failed fetch leaves the stored copy standing).
+  // Knobs are no longer fetched here — enableFlashcardsKnob and the apps'
+  // former knobs are hardcoded to their long-standing values (see globals);
+  // the readKnob mechanism and the extraStartupTasks hook below remain for
+  // reintroducing a live knob.
   final advisoriesReady = () async {
     // packageInfo gates version-bounded advisory filtering.
     await Future.wait([httpReady, packageInfoReady]);
-    advisoriesResponse = await getAdvisories(config.advisoriesUrl);
+    advisoriesResponse = loadCachedAdvisories();
+    unawaited(() async {
+      try {
+        final fresh = await refreshAdvisories(config.advisoriesUrl);
+        if (fresh != null) applyRefreshedAdvisories(fresh);
+      } catch (e) {
+        printAndLog("Background advisories refresh failed: $e");
+      }
+    }());
   }();
   // Runs config.extraStartupTasks (currently empty for every app — safe: an
   // empty list settles immediately). Kept as the concurrent slot for any future
@@ -178,14 +221,17 @@ Future<void> setupDictionaryApp(
     await readKnob(config.knobUrlBase, 'enable_account_sync', true);
   }());
 
-  // Force-upgrade check. Throws YankedVersionError only when the running
-  // version is genuinely yanked (runDictionaryApp turns that into the
-  // ForceUpgradePage); a failed fetch fails open to "not yanked".
+  // Force-upgrade check. Throws YankedVersionError when the list stored by the
+  // last launch says this version is yanked and a fresh fetch doesn't say
+  // otherwise (runDictionaryApp turns that into the ForceUpgradePage). In
+  // every other case it returns without waiting on the network and fetches the
+  // list behind the first screen, reporting a newly yanked version through
+  // onYankedVersionDiscovered.
   final yankedCheckReady = () async {
     if (!checkYankedVersion) return;
     await Future.wait([packageInfoReady, httpReady]);
     await GitHubYankedVersionChecker(config.yankedVersionsUrl)
-        .throwIfShouldUpgrade();
+        .throwIfShouldUpgrade(onYankedLater: onYankedVersionDiscovered);
   }();
 
   // The language the app starts in. Needs prefs (a stored choice lives there)
@@ -199,17 +245,21 @@ Future<void> setupDictionaryApp(
   // Essential data: resolve media + build the loader (may read the extra knobs,
   // e.g. SLSL's use_cdn_url), then load the dictionary — from disk, or a
   // blocking download if the local cache is empty. Gated only on the extra
-  // knobs and the starting locale, so it overlaps the advisory / yanked /
-  // flashcards fetches.
+  // knobs and the starting locale.
   final entriesReady = () async {
     await Future.wait([extraKnobsReady, localeReady]);
     final loader = await config.setupMediaAndEntryLoader();
+    StartupTiming.dataLoadStarted();
     await loadEntriesIntoGlobal(
       loader,
       entriesGlobalReplacement: entriesGlobalReplacement,
-      onBlockingDownloadStarted: onBlockingDownloadStarted,
+      onBlockingDownloadStarted: (loader) {
+        StartupTiming.noteColdStart();
+        onBlockingDownloadStarted?.call(loader);
+      },
       dataRequestTimeout: dataRequestTimeout,
     );
+    StartupTiming.dataLoadFinished();
   }();
 
   // Barrier: everything that must be settled before the first frame. A yanked
@@ -261,6 +311,7 @@ Future<void> setupDictionaryApp(
     FlutterNativeSplash.remove();
   }
 
+  StartupTiming.mark('setup');
   printAndLog("Setup complete, running app");
 }
 
@@ -285,6 +336,12 @@ Future<void> setupDictionaryApp(
 /// first pass's bound). Failures happen inside setup's first-frame barrier, so
 /// the post-barrier steps can't have run twice; the ones that could ever be
 /// reached twice are idempotent.
+///
+/// A version found to be yanked lands on ForceUpgradePage. Usually that is
+/// known from the stored list before anything is drawn. When the list fetched
+/// behind the first screen is what says so, the page replaces whatever is up
+/// at that moment (the loading screen, the error screen or the app itself),
+/// and the app is not started afterwards if it hadn't been yet.
 Future<void> runDictionaryApp(
   DictAppBootstrapConfig config, {
   required String appName,
@@ -302,7 +359,24 @@ Future<void> runDictionaryApp(
     // Without it /word/<key> never shows up in the address bar.
     GoRouter.optionURLReflectsImperativeAPIs = true;
   }
+  StartupTiming.start();
   printAndLog("Start of main");
+
+  // Set once this version is known to be yanked, by either route. From then
+  // on the force-upgrade page owns the screen and nothing else is run.
+  var yanked = false;
+  void showForceUpgrade(YankedVersionError e) {
+    if (yanked) return;
+    yanked = true;
+    runApp(
+      ForceUpgradePage(
+        error: e,
+        iOSAppId: iOSAppId,
+        androidAppId: androidAppId,
+      ),
+    );
+  }
+
   var firstAttempt = true;
   while (true) {
     try {
@@ -314,26 +388,26 @@ Future<void> runDictionaryApp(
         onBlockingDownloadStarted: kIsWeb
             ? null // Web keeps the single runApp — see the doc comment above.
             : (loader) {
+                if (yanked) return;
                 FlutterNativeSplash.remove();
                 runApp(StartupLoadingApp(config: config, loader: loader));
               },
+        onYankedVersionDiscovered: showForceUpgrade,
         dataRequestTimeout: firstAttempt
             ? kDataFetchTimeout
             : kDataFetchTimeoutRetry,
       );
+      if (yanked) return;
       runApp(buildApp(startingLocale));
+      StartupTiming.reportAfterFirstFrame();
       return;
     } on YankedVersionError catch (e) {
-      runApp(
-        ForceUpgradePage(
-          error: e,
-          iOSAppId: iOSAppId,
-          androidAppId: androidAppId,
-        ),
-      );
+      showForceUpgrade(e);
       return;
     } catch (error, stackTrace) {
+      if (yanked) return;
       printAndLog("App startup failed: $error\n$stackTrace");
+      StartupTiming.noteRetry();
       final retry = Completer<void>();
       runApp(
         ErrorFallback(

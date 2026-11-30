@@ -466,7 +466,14 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   /// cached (or, for `.bak`, temp) file path, or the URL itself when caching is
   /// disabled. Throws on a definite fetch failure (404 / socket) — the signal
   /// [_openMedia] uses to fall back to the next candidate host.
-  Future<String> _resolveOneSource(String url, bool shouldCache) async {
+  ///
+  /// `cached` in the result says whether the file was already on the device
+  /// (true) or had to be downloaded first (false); null when the URL is handed
+  /// to the player as it is. Only the timing event reads it.
+  Future<({String source, bool? cached})> _resolveOneSource(
+    String url,
+    bool shouldCache,
+  ) async {
     // .bak recordings are never cached: fetch (or reuse) a temp copy with the
     // real extension so the player treats it like any other video. A non-200
     // throws, so a missing .bak on one host falls back to the next.
@@ -477,7 +484,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       final file = File("$dir/$newFileName");
       // Reuse the previously-downloaded temp file if it's already here instead
       // of re-fetching the .bak over the network every open.
-      if (await file.exists()) return file.path;
+      if (await file.exists()) return (source: file.path, cached: true);
       final httpClient = HttpClient();
       final request = await httpClient.getUrl(Uri.parse(url));
       final response = await request.close();
@@ -486,20 +493,27 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       }
       final bytes = await consolidateHttpClientResponseBytes(response);
       await file.writeAsBytes(bytes);
-      return file.path;
+      return (source: file.path, cached: false);
     }
     if (shouldCache && !kIsWeb) {
-      // getSingleFile throws on a failed download — that's what lets the caller
-      // move on to the next host. (Skipped on web: flutter_cache_manager's
-      // fetch is blocked by CORS on the cross-origin video host, and the
-      // browser handles HTTP caching anyway — but web uses a different player.)
-      final file = await myCacheManager.getSingleFile(url);
-      return file.path;
+      // The two steps of CacheManager.getSingleFile, taken apart only so the
+      // result can say which of them answered: a copy that is on the device
+      // and still fresh, else a download. The download throws on failure —
+      // that's what lets the caller move on to the next host. (Skipped on web:
+      // flutter_cache_manager's fetch is blocked by CORS on the cross-origin
+      // video host, and the browser handles HTTP caching anyway — but web uses
+      // a different player.)
+      final cacheFile = await myCacheManager.getFileFromCache(url);
+      if (cacheFile != null && cacheFile.validTill.isAfter(DateTime.now())) {
+        return (source: cacheFile.file.path, cached: true);
+      }
+      final downloaded = await myCacheManager.downloadFile(url);
+      return (source: downloaded.file.path, cached: false);
     }
     // Caching disabled: no cheap failure signal, so this path can't fall back —
     // hand the URL straight to the player.
     printAndLog("Caching is disabled, pulling $url from the network");
-    return url;
+    return (source: url, cached: null);
   }
 
   Future<void> _openMedia(
@@ -515,6 +529,12 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     // video_load_failed/other/file numbers.
     bool stale() => !mounted || !identical(players[idx], playerData);
     if (stale()) return;
+
+    // For the video_first_frame timing: only the video the person is looking
+    // at counts as a wait. Neighbours opened ahead of a swipe load unseen.
+    final openTimer = Stopwatch()..start();
+    final awaitedByUser = widget.isActive && idx == currentPage;
+    bool? cached;
 
     // Whether the source handed to the player ended up being a cached local
     // file or a network URL — assigned once resolution below finishes. A
@@ -646,7 +666,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         printAndLog(
           "Resolving video ${candidates[i]} (candidate ${i + 1}/${candidates.length})",
         );
-        mediaSource = await _resolveOneSource(candidates[i], shouldCache);
+        final resolved = await _resolveOneSource(candidates[i], shouldCache);
+        mediaSource = resolved.source;
+        cached = resolved.cached;
         // Only cache-manager downloads are retryable-by-eviction; .bak temp
         // copies and direct URLs are not (shouldCache is false for both).
         if (shouldCache) resolvedUrl = candidates[i];
@@ -685,6 +707,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         mediaSource.startsWith('/') || mediaSource.startsWith('file://')
         ? 'file'
         : 'url';
+    final fetchMs = openTimer.elapsedMilliseconds;
 
     if (stale()) return;
     try {
@@ -726,6 +749,26 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       final height = playerData.player.state.height;
       if (width != null && height != null && height > 0) {
         playerData.aspectRatio = width / height;
+      }
+      // The player knowing the video's size is the first point at which it has
+      // a frame to show. Timed only for a clean first load of the video the
+      // person was waiting for: a retry, an error or a timed-out wait above
+      // would each make the figure mean something else.
+      if (awaitedByUser &&
+          width != null &&
+          !retried &&
+          playerData.error == null) {
+        final totalMs = openTimer.elapsedMilliseconds;
+        printAndLog(
+          "Video ready to show after $totalMs ms, of which $fetchMs ms getting "
+          "the file (already on the device: $cached)",
+        );
+        Analytics.trackVideoFirstFrame(
+          totalMs: totalMs,
+          fetchMs: fetchMs,
+          cached: cached,
+          sourceKind: sourceKind ?? 'unknown',
+        );
       }
 
       // Listen to the playing stream to track when video first starts playing.
