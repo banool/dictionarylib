@@ -195,8 +195,28 @@ void runScreenshotSuite(DictAppTestConfig cfg, ScreenshotSuiteConfig shots) {
     await sharedPreferences.setInt(KEY_LISTS_OVERVIEW_TAB_INDEX, 0);
     advisoryShownOnce = true;
 
+    // Hold the text cursor still. The search field takes focus at launch, and
+    // on iOS a focused field animates its cursor: the only moment nothing is
+    // scheduled is the single frame, about once a second, on which one blink
+    // ends and the next hasn't started. A wait for the screen to settle got
+    // through only if its check landed on that frame, about one chance in
+    // sixty per step. With the five-second steps this suite began with, that
+    // took minutes when it worked and ran into pumpAndSettle's ten-minute
+    // limit when it didn't, on either app (measured on iPhone 17 simulators,
+    // 2026-11-30: no step in sixteen settled, and nothing else on the screen
+    // was animating). Android blinks its cursor on a timer and never had the
+    // problem. A cursor that doesn't blink settles at once, and it is drawn in
+    // every capture where a field has focus, where before it was only in the
+    // ones that happened to catch it lit.
+    EditableText.debugDeterministicCursor = true;
+    addTearDown(() => EditableText.debugDeterministicCursor = false);
+
     await tester.pumpWidget(cfg.buildApp(LOCALE_ENGLISH));
-    await tester.pumpAndSettle(const Duration(seconds: 5));
+    // Five seconds of real time for the first screen to bring in what it
+    // draws, then settled. Through settle and not a bare pumpAndSettle, so
+    // that anything else that keeps animating costs seconds, not ten minutes.
+    await tester.pump(const Duration(seconds: 5));
+    await settle(tester);
     final info = await ScreenshotNameInfo.buildScreenshotNameInfo();
 
     Future<void> capture(String name) =>
