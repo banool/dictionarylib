@@ -733,6 +733,7 @@ Widget? getInnerRelatedEntriesWidget({
   // (word, onTap) pairs for the Android TV rendering below.
   final List<(String, void Function()?)> words = [];
 
+  final locale = Localizations.localeOf(context);
   int idx = 0;
   for (String relatedWord in subEntry.getRelatedWords()) {
     bool isRelated = false;
@@ -745,7 +746,12 @@ Widget? getInnerRelatedEntriesWidget({
     } else {
       navFunction = null;
     }
-    words.add((relatedWord, navFunction));
+    // Keep the original lookup key when the related entry has no translation.
+    final phrase = relatedEntry?.getPhrase(locale);
+    final label = phrase == null || phrase.trim().isEmpty
+        ? relatedWord
+        : phrase;
+    words.add((label, navFunction));
     String suffix;
     if (idx < numRelatedWords - 1) {
       suffix = ", ";
@@ -754,7 +760,7 @@ Widget? getInnerRelatedEntriesWidget({
     }
     textSpans.add(
       TextSpan(
-        text: relatedWord,
+        text: label,
         style: TextStyle(
           color: isRelated ? colorScheme.primary : colorScheme.onSurfaceVariant,
           fontWeight: FontWeight.w600,
